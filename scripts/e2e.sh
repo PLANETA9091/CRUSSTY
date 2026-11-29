@@ -190,19 +190,19 @@ for id in $MODULES; do
 done
 
 # ------------------------------------------------- 3b. co-run bridge arm --
-# saves+faster co-run: build faster's bundled chunkgen .so and arm the
-# saves autoregen bridge through its opt-in env contract (DEFAULT OFF in
-# the c-saves engine; the envs exist ONLY for this boot and only when both
-# modules are selected). A fresh-world boot performs no absent-key reads,
-# so arming is provably inert until a real miss arrives — the gate below
-# asserts the ARM line, never heal counts.
+# saves+faster co-run: arm the saves autoregen bridge through its opt-in
+# env contract (DEFAULT OFF in the c-saves engine; the envs exist ONLY for
+# this boot and only when both modules are selected). The bridge .so is
+# ALREADY STAGED — faster's build.sh ships libcrussty_chunkgen.so inside
+# dist/faster/ (module.json main), and the install step copied it flat.
+# A fresh-world boot performs no absent-key reads, so arming is provably
+# inert until a real miss arrives — the gate below asserts the ARM line,
+# never heal counts.
 REGEN_ENVS=""
 if has_module saves && has_module faster; then
-    stage "3b. build faster's bundled chunkgen .so (autoregen bridge)"
-    cargo build --release --lib --manifest-path modules/faster/native/Cargo.toml \
-        || fail "cargo build faster/native"
-    REGEN_SO="$REPO/modules/faster/native/target/release/libcrussty_chunkgen.so"
-    [ -f "$REGEN_SO" ] || fail "faster native did not produce libcrussty_chunkgen.so"
+    stage "3b. arm the saves autoregen bridge (staged faster chunkgen .so)"
+    REGEN_SO="$REPO/modules/faster/libcrussty_chunkgen.so"
+    [ -f "$REGEN_SO" ] || fail "the staged faster module carries no libcrussty_chunkgen.so"
     REGEN_ENVS="CSAVES_AUTOREGEN=1 CSAVES_REGEN_LIB=$REGEN_SO"
     log "autoregen bridge envs: $REGEN_ENVS"
 fi
