@@ -17,7 +17,11 @@
 # Requirements: java 21+ (javac/jar), cargo, curl, python3, setsid (util-linux).
 # Env overrides: PURPUR_VERSION (1.21.10), SERVER_PORT (25566),
 #   TIMEOUT_SEC (boot wait, 420), MODULES (ids to build+install:
-#   "hello dist crussty").
+#   "hello dist crussty c-moduleslist" default; e.g. "saves faster" boots two
+#   REAL modules from their own repos in ONE server), E2E_SRC_CACHE (local
+#   iteration only: directory of warm per-module clones; CI never sets it and
+#   always clones fresh), E2E_RELOAD_ID (module to hot-reload, default: the
+#   first MODULES id).
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -67,6 +71,22 @@ log()  { printf '%s\n' "[e2e] $*"; }
 fail() { printf '%s\n' "[e2e] FAIL: $*" >&2; exit 1; }
 
 require() { command -v "$1" >/dev/null 2>&1 || fail "missing tool: $1"; }
+
+has_module() { case " $MODULES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+
+# The module's entry library name: module.json "main" (a path relative to the
+# module dir), defaulting to the platform cdylib name for the plugin id.
+main_of() { # $1 = module dir carrying module.json
+    python3 - "$1/module.json" <<'EOF'
+import json, sys
+try:
+    m = json.load(open(sys.argv[1]))
+except Exception:
+    print("")
+    raise SystemExit
+print(m.get("main") or "")
+EOF
+}
 
 if command -v setsid >/dev/null 2>&1; then SETSID="setsid"; else SETSID=""; fi
 
@@ -123,21 +143,50 @@ for id in $MODULES; do
     repo="$(module_repo "$id")"
     src="$SERIAL_DIR/mod-src/$id"
     log "clone + build + install module: $id ($repo)"
-    git clone --depth 1 "https://github.com/$repo.git" "$src" >/dev/null 2>&1 \
-        || fail "cannot clone $repo"
-    [ -f "$src/Cargo.toml" ] || fail "module $id has no Cargo.toml in $repo"
+    if [ -n "${E2E_SRC_CACHE:-}" ] && [ -d "$E2E_SRC_CACHE/$id/.git" ]; then
+        # LOCAL ITERATION ONLY (CI never sets it): hardlink-copy a warm clone
+        # instead of a fresh checkout, then sync the copy to the current
+        # origin tip so what gets built is still the shipped code.
+        log "module $id: E2E_SRC_CACHE hit — hardlink copy of $E2E_SRC_CACHE/$id"
+        mkdir -p "$src"
+        cp -al "$E2E_SRC_CACHE/$id/." "$src/" || cp -r "$E2E_SRC_CACHE/$id/." "$src/"
+        git -C "$src" fetch --depth 1 origin HEAD >/dev/null 2>&1 || true
+        git -C "$src" reset --hard --FETCH_HEAD >/dev/null 2>&1 || true
+    else
+        git clone --depth 1 "https://github.com/$repo.git" "$src" >/dev/null 2>&1 \
+            || fail "cannot clone $repo"
+    fi
     [ -f "$src/module.json" ] || fail "module $id has no module.json"
-    cargo build --manifest-path "$src/Cargo.toml" || fail "cargo build $id"
-    # The [lib] name may differ from the module id (cargo forbids hyphens in
-    # library target names, while manifest ids may carry them), so resolve the
-    # produced artifact instead of assuming `lib$id.so`.
-    LIB_NAME="$(sed -n '/^\[lib\]/,/^\[/p' "$src/Cargo.toml" | sed -n 's/^name *= *"\(.*\)"/\1/p' | head -1)"
-    LIB_NAME="${LIB_NAME:-$id}"
     mkdir -p "$REPO/modules/$id"
-    cp "$src/module.json" "$REPO/modules/$id/"
-    cp "$src/target/debug/lib$LIB_NAME.so" "$REPO/modules/$id/lib$id.so"
-    # bundled native deps (e.g. c-crussty/native) are part of the module
-    [ -d "$src/native" ] && cp -r "$src/native" "$REPO/modules/$id/"
+    if [ -f "$src/build.sh" ]; then
+        # Module staging contract: the repo's own build.sh produces dist/<id>/
+        # — module.json + the entry .so (named EXACTLY by module.json "main")
+        # + bundled resources parked as *.x (e.g. faster's CrusstyGen.jar.x,
+        # kept off the runtime's archive-module probe). The dist dir IS the
+        # module; install it flat.
+        bash "$src/build.sh" >/dev/null || fail "bash build.sh ($id)"
+        DIST="$src/dist/$id"
+        [ -f "$DIST/module.json" ] || fail "module $id build.sh produced no dist/$id/module.json"
+        find "$DIST" -maxdepth 1 -type f -exec cp -f {} "$REPO/modules/$id/" \;
+    else
+        [ -f "$src/Cargo.toml" ] || fail "module $id has no Cargo.toml or build.sh in $repo"
+        cargo build --manifest-path "$src/Cargo.toml" || fail "cargo build $id"
+        # The [lib] name may differ from the module id (cargo forbids hyphens in
+        # library target names, while manifest ids may carry them), so resolve the
+        # produced artifact instead of assuming `lib$id.so`.
+        LIB_NAME="$(sed -n '/^\[lib\]/,/^\[/p' "$src/Cargo.toml" | sed -n 's/^name *= *"\(.*\)"/\1/p' | head -1)"
+        LIB_NAME="${LIB_NAME:-$id}"
+        MAIN="$(main_of "$src")"
+        if [ -n "$MAIN" ]; then ART="$MAIN"; else ART="lib$id.so"; fi
+        cp "$src/module.json" "$REPO/modules/$id/"
+        cp "$src/target/debug/lib$LIB_NAME.so" "$REPO/modules/$id/$ART"
+        # bundled native deps (e.g. c-crussty/native) are part of the module
+        [ -d "$src/native" ] && cp -r "$src/native" "$REPO/modules/$id/"
+    fi
+    if [ -n "${E2E_SRC_CACHE:-}" ] && [ ! -d "$E2E_SRC_CACHE/$id" ]; then
+        mkdir -p "$E2E_SRC_CACHE"
+        cp -al "$src" "$E2E_SRC_CACHE/$id" 2>/dev/null || cp -r "$src" "$E2E_SRC_CACHE/$id"
+    fi
 done
 
 # --------------------------------------------------------------- 4. boot
@@ -163,48 +212,70 @@ START="$SECONDS"
 DEADLINE=$(( $(date +%s) + TIMEOUT_SEC ))
 log "launcher pid $LAUNCHER_PID; waiting up to ${TIMEOUT_SEC}s for markers"
 
-found_pipeline=0; found_hello=0; found_native=0
+found_pipeline=0; found_hello=0; found_native=0; found_done=0
+declare -A INIT_OK
 while :; do
     for target in "$SERVER_TEE" "$LAUNCHER_LOG"; do
         [ -f "$target" ] || continue
         if grep -q "pipeline ready" "$target"; then found_pipeline=1; fi
         if grep -q "hello from native c-plugin" "$target"; then found_hello=1; fi
         if grep -q "native surface live" "$target"; then found_native=1; fi
+        if grep -q "Done (" "$target"; then found_done=1; fi
+        for id in $MODULES; do
+            grep -q "module $id -> init rc=0" "$target" && INIT_OK[$id]=1
+        done
     done
     if ! kill -0 "$LAUNCHER_PID" 2>/dev/null; then
         RC=0; wait "$LAUNCHER_PID" 2>/dev/null || RC=$?
         fail "launcher exited early (exit $RC); tail: $(tail -c 1500 "$LAUNCHER_LOG" 2>/dev/null)"
     fi
-    [ "$found_pipeline" -eq 1 ] && [ "$found_hello" -eq 1 ] && break
+    ALL_INIT=1
+    for id in $MODULES; do [ "${INIT_OK[$id]:-0}" = 1 ] || ALL_INIT=0; done
+    [ "$found_pipeline" -eq 1 ] && [ "$ALL_INIT" -eq 1 ] && [ "$found_done" -eq 1 ] && break
     if [ "$(date +%s)" -ge "$DEADLINE" ]; then
-        fail "timeout after ${TIMEOUT_SEC}s (pipeline=$found_pipeline hello=$found_hello native=$found_native); server log tail: $(tail -c 4000 "$SERVER_LOG" 2>/dev/null)"
+        MISS=""
+        for id in $MODULES; do [ "${INIT_OK[$id]:-0}" = 1 ] || MISS="$MISS $id"; done
+        fail "timeout after ${TIMEOUT_SEC}s (pipeline=$found_pipeline done=$found_done not-initialized:${MISS:- none}); server log tail: $(tail -c 4000 "$SERVER_LOG" 2>/dev/null)"
     fi
     sleep "$POLL_SEC"
 done
+log "boot ok: pipeline ready, Done, init rc=0 for:${INIT_OK[*]}"
 
 # ---------------------------------------------------------------- 5. reload
 stage "5. hot-reload: rebuild a module (new inode), SIGUSR1, assert purge + alive"
 log "pipeline ready=$found_pipeline  hello native=$found_hello  crussty live=$found_native"
 
-RELOAD_ID="${E2E_RELOAD_ID:-hello}"
+RELOAD_ID="${E2E_RELOAD_ID:-$(echo $MODULES | awk '{print $1}')}"
+has_module "$RELOAD_ID" || fail "E2E_RELOAD_ID '$RELOAD_ID' is not in MODULES ($MODULES)"
 m="$SERIAL_DIR/mod-src/$RELOAD_ID"
-[ -f "$m/Cargo.toml" ] || fail "reload module not found: $RELOAD_ID (mod-src clone)"
+[ -d "$m" ] || fail "reload module not found: $RELOAD_ID (mod-src clone)"
 
-# Honest reload: the .so the server has dlopened must change on disk (new
-# inode) BEFORE the trigger, exactly like a developer rebuilding a module.
-# Force a real recompile: cargo's up-to-date check can no-op even when its
-# output got replaced by our previous install (artifacts end up hardlinked
-# to the installed copy), so the artifact is removed first.
 INSTALLED="$REPO/modules/$RELOAD_ID"
-OLD_INODE="$(stat -c '%i' "$INSTALLED/lib$RELOAD_ID.so")"
-touch "$m/src/lib.rs"
-rm -f "$m/target/debug/lib$RELOAD_ID.so"
-cargo build --manifest-path "$m/Cargo.toml" || fail "rebuild $RELOAD_ID for reload"
+RMAIN="$(main_of "$INSTALLED")"
+[ -n "$RMAIN" ] || RMAIN="lib$RELOAD_ID.so"
+OLD_INODE="$(stat -c '%i' "$INSTALLED/$RMAIN")"
+if [ -f "$m/build.sh" ]; then
+    # Same staging contract as stage 3: build.sh -> dist/<id>/, the entry
+    # rides under its manifest name. Touch the crate so the rebuild is real.
+    [ -f "$m/native/src/lib.rs" ] && touch "$m/native/src/lib.rs"
+    [ -f "$m/src/lib.rs" ] && touch "$m/src/lib.rs"
+    bash "$m/build.sh" >/dev/null || fail "rebuild $RELOAD_ID for reload (build.sh)"
+    ART_OUT="$m/dist/$RELOAD_ID/$RMAIN"
+else
+    [ -f "$m/Cargo.toml" ] || fail "reload module has no Cargo.toml or build.sh: $RELOAD_ID"
+    touch "$m/src/lib.rs"
+    LIB_NAME="$(sed -n '/^\[lib\]/,/^\[/p' "$m/Cargo.toml" | sed -n 's/^name *= *"\(.*\)"/\1/p' | head -1)"
+    LIB_NAME="${LIB_NAME:-$RELOAD_ID}"
+    rm -f "$m/target/debug/lib$LIB_NAME.so"
+    cargo build --manifest-path "$m/Cargo.toml" || fail "rebuild $RELOAD_ID for reload"
+    ART_OUT="$m/target/debug/lib$LIB_NAME.so"
+fi
+[ -f "$ART_OUT" ] || fail "rebuild produced no artifact: $ART_OUT"
 # Replace via mv (new directory entry): guaranteed new inode — in-place cp
 # would keep the inode and the server's dlopen cache could return the same
 # mapping.
-mv -f "$m/target/debug/lib$RELOAD_ID.so" "$INSTALLED/lib$RELOAD_ID.so"
-NEW_INODE="$(stat -c '%i' "$INSTALLED/lib$RELOAD_ID.so")"
+mv -f "$ART_OUT" "$INSTALLED/$RMAIN"
+NEW_INODE="$(stat -c '%i' "$INSTALLED/$RMAIN")"
 if [ "$OLD_INODE" = "$NEW_INODE" ]; then
     fail "reload artifact not actually replaced (same inode $OLD_INODE)"
 fi
@@ -237,6 +308,7 @@ kill -0 "$JAVA_PID" 2>/dev/null || fail "server died during hot-reload (reload=$
 log "hot-reload ok: reloaded=$found_reload hook-purge=$found_purge"
 
 # -------------------------------------------- 5b. /modules native command
+if has_module c-moduleslist; then
 stage "5b. /modules command replies like /plugins (no plugin involved)"
 # The console accepts input once the server is up; keep typing until the
 # reply shows up (bounded), so this stage has no ordering burden on boot.
@@ -259,6 +331,9 @@ kill -0 "$JAVA_PID" 2>/dev/null || fail "server died before /modules check (reg=
 [ "$found_listed" -eq 1 ] || fail "/modules reply does not list c-moduleslist (tail: $(tail -c 2000 "$LAUNCHER_LOG" 2>/dev/null))"
 N="$(grep -o 'Modules ([0-9]\+):' "$SERVER_TEE" "$LAUNCHER_LOG" 2>/dev/null | head -1)"
 log "modules command ok: ${N:-Modules (?)}, reply listed c-moduleslist"
+else
+log "STAGE 5b SKIPPED: c-moduleslist not in MODULES ($MODULES)"
+fi
 
 # ---------------------------------------------------------------- 6. stop
 stage "6. graceful stop"
@@ -385,8 +460,9 @@ log "crussty build ok: $CB_JAR ($(du -h "$CB_JAR" | cut -f1))"
 echo
 echo "================ E2E PASS ================"
 echo "  kernel:    purpur-$PURPUR_VERSION"
-echo "  modules:   $MODULES"
+echo "  modules:   $MODULES (one server; init rc=0 for each)"
 echo "  pipeline:  ready"
+echo "  done:      server reached the Done marker"
 echo "  hello:     from native c-plugin"
 echo "  crussty:   $([ "$found_native" -eq 1 ] && echo "native surface live" || echo "NOT verified (check modules/crussty/native/)")"
 echo "  single-jar: $([ "$SJ_SKIPPED" -eq 1 ] && echo "SKIPPED (catalog unreachable; add CATALOG_TOKEN secret)" || echo "boot + hot-reload ok")"

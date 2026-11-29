@@ -8,22 +8,43 @@ on:
 
 jobs:
   e2e:
-    name: e2e (purpur, linux)
+    name: e2e-${{ matrix.name }} (purpur, linux)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The bundled demo set — the original boot + hot-reload proof.
+          - name: bundled
+            modules: "hello dist crussty c-moduleslist"
+            reload: ""
+            java: "21"
+          # Two REAL modules from their own repos, co-running in ONE server:
+          # c-saves (world storage engine) + c-faster (native chunkgen).
+          # JDK 25: c-faster's plugin stage compiles against the Paper 26.3
+          # paper-api classes (Java 25 bytecode).
+          - name: saves-faster
+            modules: "saves faster"
+            reload: "faster"
+            java: "25.0.5"
     steps:
       - uses: actions/checkout@v4
 
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends openjdk-21-jdk-headless curl unzip
+          sudo apt-get install -y --no-install-recommends curl unzip
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+
+      - name: Install Rust
+        run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          # ubuntu-latest images default to Java 17; force the freshly
-          # installed JDK 21 on PATH (e2e.sh requires 21+).
-          echo "/usr/lib/jvm/java-21-openjdk-amd64/bin" >> "$GITHUB_PATH"
-          echo "JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64" >> "$GITHUB_ENV"
 
       - name: Unit tests (all crates)
         run: |
@@ -35,16 +56,15 @@ jobs:
       - name: E2E (boot purpur, markers, hot-reload, stop)
         run: bash scripts/e2e.sh
         env:
-          # Optional PAT with read access to the private PLANETA9091/crussty-catalog
-          # repo (module catalog index for the single-jar distribution stage).
-          # Without it stage 7 is reported as an honest SKIP, not a failure.
           CATALOG_TOKEN: ${{ secrets.CATALOG_TOKEN }}
+          MODULES: ${{ matrix.modules }}
+          E2E_RELOAD_ID: ${{ matrix.reload }}
 
       - name: Upload e2e logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: e2e-logs
+          name: e2e-logs-${{ matrix.name }}
           path: |
             logs/
             hs_err_pid*.log
