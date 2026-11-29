@@ -189,6 +189,24 @@ for id in $MODULES; do
     fi
 done
 
+# ------------------------------------------------- 3b. co-run bridge arm --
+# saves+faster co-run: build faster's bundled chunkgen .so and arm the
+# saves autoregen bridge through its opt-in env contract (DEFAULT OFF in
+# the c-saves engine; the envs exist ONLY for this boot and only when both
+# modules are selected). A fresh-world boot performs no absent-key reads,
+# so arming is provably inert until a real miss arrives — the gate below
+# asserts the ARM line, never heal counts.
+REGEN_ENVS=""
+if has_module saves && has_module faster; then
+    stage "3b. build faster's bundled chunkgen .so (autoregen bridge)"
+    cargo build --release --lib --manifest-path modules/faster/native/Cargo.toml \
+        || fail "cargo build faster/native"
+    REGEN_SO="$REPO/modules/faster/native/target/release/libcrussty_chunkgen.so"
+    [ -f "$REGEN_SO" ] || fail "faster native did not produce libcrussty_chunkgen.so"
+    REGEN_ENVS="CSAVES_AUTOREGEN=1 CSAVES_REGEN_LIB=$REGEN_SO"
+    log "autoregen bridge envs: $REGEN_ENVS"
+fi
+
 # --------------------------------------------------------------- 4. boot
 stage "4. boot server via run.sh"
 printf 'eula=true\n' > eula.txt
@@ -196,7 +214,7 @@ rm -f "$SERVER_LOG" "$LAUNCHER_LOG" "$SERVER_TEE"
 mkfifo "$SERIAL_DIR/stdin"
 exec 9<>"$SERIAL_DIR/stdin"   # keep a writer open so the fifo never blocks
 
-$SETSID ./run.sh --port "$SERVER_PORT" \
+$SETSID env $REGEN_ENVS ./run.sh --port "$SERVER_PORT" \
     < "$SERIAL_DIR/stdin" > "$LAUNCHER_LOG" 2>&1 &
 LAUNCHER_PID=$!
 
@@ -240,6 +258,15 @@ while :; do
     sleep "$POLL_SEC"
 done
 log "boot ok: pipeline ready, Done, init rc=0 for:${INIT_OK[*]}"
+
+if [ -n "$REGEN_ENVS" ]; then
+    ARMED=0
+    for target in "$SERVER_TEE" "$LAUNCHER_LOG"; do
+        if [ -f "$target" ] && grep -q "autoregen bridge:" "$target"; then ARMED=1; fi
+    done
+    [ "$ARMED" = 1 ] || fail "the saves autoregen bridge never armed (c-saves lines in server log: $(grep -c 'c-saves' "$SERVER_TEE" 2>/dev/null || echo 0))"
+    log "autoregen bridge ARMED in the co-run boot (frozen ABI v2, region store, DEFAULT OFF elsewhere)"
+fi
 
 # ---------------------------------------------------------------- 5. reload
 stage "5. hot-reload: rebuild a module (new inode), SIGUSR1, assert purge + alive"
