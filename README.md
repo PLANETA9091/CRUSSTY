@@ -224,6 +224,13 @@ JVM** — `java.*`/`jdk.*` included:
   `MinHeapFreeRatio`/`MaxHeapFreeRatio` pair through the HotSpot
   diagnostic MBean — no restart; `CRUSSTY_ALLOC_SAMPLE=<bytes>` arms
   allocation sampling).
+- **GC entry-point replacement** (`gc.rs`, CPB 3): the native
+  `java.lang.Runtime.gc()` — the entry `System.gc()` funnels into — is
+  re-bound via `RegisterNatives` to a Rust handler: the JVM's own native
+  entry is no longer reached by any caller. Policies: `force` (a real
+  full GC, executed by our code), `skip` (requests counted, published,
+  absorbed — no collection runs), `original` (restore the JVM's own
+  linkage). Env: `CRUSSTY_SYSTEM_GC=force|skip`.
 
 See [the docs](https://planeta9091.github.io/CRUSSTY/sdk-javacore.html)
 for the module-side API (`cplug_sdk::{graft, javacore, gc}`).

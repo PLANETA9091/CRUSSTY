@@ -1,0 +1,16 @@
+[package]
+name = "gc-surgery"
+version = "0.1.0"
+edition = "2021"
+description = "CRUSSTY live-proof module: java.lang.Math.max and the Runtime.gc() entry point execute as Rust code"
+
+[lib]
+name = "gc_surgery"
+crate-type = ["cdylib"]
+
+[dependencies]
+cplug-abi = { path = "../../cplug-abi" }
+cplug-sdk = { path = "../../cplug-sdk" }
+
+[profile.release]
+opt-level = "z"

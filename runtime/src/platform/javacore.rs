@@ -169,6 +169,9 @@ fn retransform_tolerant(env: &Jvmti, batch: &[jni_sys::jclass]) -> (usize, usize
                 let Some(name) = name else {
                     return (0, 1);
                 };
+                eprintln!(
+                    "[crussty-runtime] sweep: retransform {name} refused ({e:?}) — redefine fallback"
+                );
                 match redefine_through_pipeline(env, &name, batch[0]) {
                     Ok(true) => return (1, 0),
                     Ok(false) => return (0, 0), // no patch matched — nothing to do
@@ -329,6 +332,11 @@ pub fn redefine_through_pipeline(
     if !patched {
         return Ok(false);
     }
+    eprintln!(
+        "[crussty-runtime] redefine {name}: {} → {} bytes (pipeline-patched), RedefineClasses…",
+        pristine.len(),
+        bytes.len()
+    );
     let def = jvmti_bindings::sys::jvmti::jvmtiClassDefinition {
         klass: cls,
         class_byte_count: bytes.len() as i32,

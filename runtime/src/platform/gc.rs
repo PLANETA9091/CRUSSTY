@@ -30,6 +30,7 @@
 //! which lives in the platform loader: reachable from the application
 //! loader, NOT from a bootstrap-defined class).
 
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -141,6 +142,152 @@ pub fn force_gc() -> Result<(), String> {
             .map_err(|e| format!("ForceGarbageCollection: {e:?}"))
     })
     .unwrap_or_else(|| Err("VM not attachable".to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// GC entry-point replacement — the system GC request path becomes OUR code
+// ---------------------------------------------------------------------------
+
+/// What a re-bound `java.lang.Runtime.gc()` does with a GC request.
+///
+/// `Runtime.gc` is the NATIVE entry the whole programmatic GC chain funnels
+/// into (`System.gc()` is a plain Java method whose body calls
+/// `Runtime.getRuntime().gc()`), so re-binding it via `RegisterNatives`
+/// replaces the CODE of every programmatic GC request in the JVM with a
+/// Rust handler — no bytecode rewriting, works on the already-loaded class.
+/// The JVM's own native entry (`JVM_GC`) is no longer reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestPolicy {
+    /// The request produces a real full GC — the original semantics, executed
+    /// by our code (JVMTI ForceGarbageCollection) instead of the JVM's own
+    /// native entry.
+    Force,
+    /// The request ends in Rust: counted, published, ignored. No GC runs —
+    /// the strongest proof that the code is ours.
+    Skip,
+}
+
+impl RequestPolicy {
+    fn id(self) -> i32 {
+        match self {
+            RequestPolicy::Force => 0,
+            RequestPolicy::Skip => 1,
+        }
+    }
+    fn from_id(v: i32) -> Option<RequestPolicy> {
+        match v {
+            0 => Some(RequestPolicy::Force),
+            1 => Some(RequestPolicy::Skip),
+            _ => None,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            RequestPolicy::Force => "force",
+            RequestPolicy::Skip => "skip",
+        }
+    }
+}
+
+/// The armed request policy ([`RequestPolicy::id`]; default = Force — the
+/// original semantics, only the code changed).
+static REQUEST_POLICY: AtomicU32 = AtomicU32::new(0);
+/// Programmatic GC requests that reached the re-bound entry.
+static GC_REQUESTS: AtomicU64 = AtomicU64::new(0);
+/// Whether `Runtime.gc` is currently re-bound (stats_json reporting).
+static RUNTIME_GC_REBOUND: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Replace the code of `java.lang.Runtime.gc()` (and thereby `System.gc()`)
+/// with [`runtime_gc_handler`]. `java.lang.Runtime` is long loaded by the
+/// time anything can call this — `RegisterNatives` re-binds an existing
+/// native method in place, no class-load machinery involved.
+pub fn rebind_runtime_gc(policy: RequestPolicy) -> Result<(), String> {
+    REQUEST_POLICY.store(policy.id() as u32, Ordering::Relaxed);
+    let rc = register_runtime_gc_native(runtime_gc_handler as *mut c_void);
+    if rc.is_ok() {
+        RUNTIME_GC_REBOUND.store(true, Ordering::Release);
+        eprintln!(
+            "[crussty-runtime] gc: Runtime.gc() re-bound to CRUSSTY Rust code (policy: {}); \
+             System.gc() now executes Rust",
+            policy.name()
+        );
+    }
+    rc
+}
+
+/// Restore the JVM's own linkage: `RegisterNatives` with a NULL function
+/// pointer re-enables the default library lookup (the original
+/// `Java_java_lang_Runtime_gc`).
+pub fn restore_runtime_gc() -> Result<(), String> {
+    let rc = register_runtime_gc_native(std::ptr::null_mut());
+    if rc.is_ok() {
+        RUNTIME_GC_REBOUND.store(false, Ordering::Release);
+        eprintln!("[crussty-runtime] gc: Runtime.gc() restored to the JVM's own native");
+    }
+    rc
+}
+
+/// RegisterNatives on `java/lang/Runtime` for `gc()V` with the given fn
+/// pointer (NULL = restore the default binding).
+fn register_runtime_gc_native(fn_ptr: *mut c_void) -> Result<(), String> {
+    crate::with_attached_env(|env| -> Result<(), String> {
+        let cls = env
+            .find_class(jni::jni_str!("java/lang/Runtime"))
+            .map_err(|e| format!("find Runtime: {e:?}"))?;
+        let name = std::ffi::CString::new("gc").expect("no interior NUL");
+        let sig = std::ffi::CString::new("()V").expect("no interior NUL");
+        let method = unsafe {
+            jni::NativeMethod::from_raw_parts(
+                jni::strings::JNIStr::from_ptr(name.as_ptr()),
+                jni::strings::JNIStr::from_ptr(sig.as_ptr()),
+                fn_ptr,
+            )
+        };
+        unsafe { env.register_native_methods(cls, &[method]) }
+            .map_err(|e| format!("RegisterNatives Runtime.gc: {e:?}"))
+    })
+    .unwrap_or(Err("VM not attachable".to_string()))
+}
+
+/// The Rust implementation of `Runtime.gc()` — the JVM hands over an attached
+/// thread and typed arguments through the standard JNI native ABI (here:
+/// `(env, this)` for the instance method), zero marshalling. Every
+/// programmatic GC request in the process now flows through this function.
+pub(crate) unsafe extern "system" fn runtime_gc_handler(
+    _env: *mut jni::sys::JNIEnv,
+    _this: jni::sys::jobject,
+) {
+    let n = GC_REQUESTS.fetch_add(1, Ordering::Relaxed) + 1;
+    let policy = REQUEST_POLICY.load(Ordering::Relaxed) as i32;
+    eprintln!(
+        "[crussty-runtime] gc: Runtime.gc() #{} executed as CRUSSTY Rust code \
+         (policy: {} — {})",
+        n,
+        RequestPolicy::from_id(policy).map(|p| p.name()).unwrap_or("?"),
+        match RequestPolicy::from_id(policy) {
+            Some(RequestPolicy::Force) => "forcing a real full GC",
+            _ => "request absorbed, no collection",
+        }
+    );
+    // Event bus: modules can subscribe to the REQUEST edge (before the
+    // collection, unlike crussty.gc.pause) — e.g. flush caches first.
+    super::events::global_ref().publish(
+        "crussty.gc.request",
+        &serde_json::json!({
+            "source": "Runtime.gc",
+            "calls": n,
+            "policy": RequestPolicy::from_id(policy).map(|p| p.name()).unwrap_or("?"),
+        }),
+    );
+    match RequestPolicy::from_id(policy) {
+        Some(RequestPolicy::Force) => {
+            if let Err(e) = force_gc() {
+                eprintln!("[crussty-runtime] gc request #{n}: force failed: {e}");
+            }
+        }
+        _ => {} // Skip — the request ends here, in Rust
+    }
 }
 
 /// Current mode id (0 = Off) — cheap, lock-free.
@@ -298,6 +445,7 @@ pub fn sampled_alloc_estimate() -> u64 {
 /// `{"mode":1,"count":4,"total_pause_ms":..,"max_pause_ms":..,
 ///   "last_pause_ms":..,"avg_pause_ms":..,
 ///   "alloc_sampling_interval":0,"alloc_estimate_bytes":0,
+///   "gc_request_policy":"force","gc_requests":2,"runtime_gc_rebound":true,
 ///   "heap":{"used":..,"committed":..,"max":..}}`.
 pub fn stats_json() -> String {
     let count = GC_COUNT.load(Ordering::Relaxed);
@@ -310,6 +458,10 @@ pub fn stats_json() -> String {
         0.0
     };
     let heap = heap_usage().map(|(u, c, m)| serde_json::json!({ "used": u, "committed": c, "max": m }));
+    let policy = match RequestPolicy::from_id(REQUEST_POLICY.load(Ordering::Relaxed) as i32) {
+        Some(p) if RUNTIME_GC_REBOUND.load(Ordering::Relaxed) => p.name(),
+        _ => "original",
+    };
     serde_json::json!({
         "mode": MODE.load(Ordering::Relaxed),
         "count": count,
@@ -320,14 +472,39 @@ pub fn stats_json() -> String {
         "alloc_sampling_interval": SAMPLE_INTERVAL_BYTES.load(Ordering::Relaxed),
         "alloc_estimate_bytes": SAMPLED_EST_BYTES.load(Ordering::Relaxed),
         "sample_count": SAMPLED_COUNT.load(Ordering::Relaxed),
+        "gc_request_policy": policy,
+        "gc_requests": GC_REQUESTS.load(Ordering::Relaxed),
+        "runtime_gc_rebound": RUNTIME_GC_REBOUND.load(Ordering::Relaxed),
         "heap": heap,
     })
     .to_string()
 }
 
-/// Boot-time arming: env `CRUSSTY_GC_MODE` + `CRUSSTY_ALLOC_SAMPLE`. Called
-/// from bring_up (the VM is live; GcHelper defines lazily on first JNI use).
+/// Boot-time arming: env `CRUSSTY_GC_MODE` + `CRUSSTY_ALLOC_SAMPLE` +
+/// `CRUSSTY_SYSTEM_GC`. Called from bring_up (the VM is live; GcHelper
+/// defines lazily on first JNI use).
 pub fn install() {
+    if let Ok(m) = std::env::var("CRUSSTY_SYSTEM_GC") {
+        match m.trim().to_ascii_lowercase().as_str() {
+            "force" => match rebind_runtime_gc(RequestPolicy::Force) {
+                Ok(()) => {}
+                Err(e) => eprintln!("[crussty-runtime] CRUSSTY_SYSTEM_GC=force failed: {e}"),
+            },
+            "skip" => match rebind_runtime_gc(RequestPolicy::Skip) {
+                Ok(()) => {}
+                Err(e) => eprintln!("[crussty-runtime] CRUSSTY_SYSTEM_GC=skip failed: {e}"),
+            },
+            "original" => {
+                if let Err(e) = restore_runtime_gc() {
+                    eprintln!("[crussty-runtime] CRUSSTY_SYSTEM_GC=original failed: {e}");
+                }
+            }
+            "" => {}
+            other => eprintln!(
+                "[crussty-runtime] unknown CRUSSTY_SYSTEM_GC '{other}' (want force|skip|original)"
+            ),
+        }
+    }
     if let Ok(m) = std::env::var("CRUSSTY_GC_MODE") {
         let mode = match m.trim().to_ascii_lowercase().as_str() {
             "compact" => Some(Mode::Compact),
@@ -414,6 +591,17 @@ mod tests {
     }
 
     #[test]
+    fn request_policy_mapping() {
+        assert_eq!(RequestPolicy::Force.id(), 0);
+        assert_eq!(RequestPolicy::Skip.id(), 1);
+        assert_eq!(RequestPolicy::from_id(0), Some(RequestPolicy::Force));
+        assert_eq!(RequestPolicy::from_id(1), Some(RequestPolicy::Skip));
+        assert_eq!(RequestPolicy::from_id(9), None);
+        assert_eq!(RequestPolicy::Force.name(), "force");
+        assert_eq!(RequestPolicy::Skip.name(), "skip");
+    }
+
+    #[test]
     fn stats_json_shape() {
         let v: serde_json::Value = serde_json::from_str(&stats_json()).unwrap();
         for key in [
@@ -425,8 +613,35 @@ mod tests {
             "avg_pause_ms",
             "alloc_sampling_interval",
             "alloc_estimate_bytes",
+            "gc_request_policy",
+            "gc_requests",
+            "runtime_gc_rebound",
         ] {
             assert!(v.get(key).is_some(), "stats missing {key}");
         }
+    }
+
+    #[test]
+    fn gc_request_handler_counts_and_absorbs() {
+        // Skip policy: the handler runs on a bare thread (env/this unused),
+        // counts the request, publishes the event, collects NOTHING — no JVM
+        // involved (force would only degrade to an Err log without one).
+        REQUEST_POLICY.store(RequestPolicy::Skip.id() as u32, Ordering::Relaxed);
+        let before = GC_REQUESTS.load(Ordering::Relaxed);
+        unsafe { runtime_gc_handler(std::ptr::null_mut(), std::ptr::null_mut()) };
+        unsafe { runtime_gc_handler(std::ptr::null_mut(), std::ptr::null_mut()) };
+        assert_eq!(GC_REQUESTS.load(Ordering::Relaxed), before + 2);
+        // The stats snapshot carries the new fields and reports the rebind.
+        RUNTIME_GC_REBOUND.store(true, Ordering::Release);
+        let v: serde_json::Value = serde_json::from_str(&stats_json()).unwrap();
+        assert_eq!(v["gc_request_policy"], "skip");
+        assert!(v["gc_requests"].as_u64().unwrap() >= 2);
+        assert_eq!(v["runtime_gc_rebound"], true);
+        RUNTIME_GC_REBOUND.store(false, Ordering::Release);
+        // Un-rebound state reports the original policy regardless of the
+        // stored mode.
+        let v: serde_json::Value = serde_json::from_str(&stats_json()).unwrap();
+        assert_eq!(v["gc_request_policy"], "original");
+        REQUEST_POLICY.store(RequestPolicy::Force.id() as u32, Ordering::Relaxed);
     }
 }

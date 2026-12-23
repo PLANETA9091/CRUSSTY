@@ -1460,6 +1460,24 @@ unsafe extern "C" fn n_gc_alloc_sampling(interval_bytes: i32) -> i32 {
     }
 }
 
+unsafe extern "C" fn n_gc_system_gc_override(mode: i32) -> i32 {
+    let rc = match mode {
+        0 => gc::rebind_runtime_gc(gc::RequestPolicy::Force),
+        1 => gc::rebind_runtime_gc(gc::RequestPolicy::Skip),
+        2 => gc::restore_runtime_gc(),
+        _ => {
+            return -2;
+        }
+    };
+    match rc {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("[c-bridge] gc system-gc override (mode {mode}): {e}");
+            -1
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // table
 // ---------------------------------------------------------------------------
@@ -1503,6 +1521,8 @@ pub static PLATFORM_API: CPlatformApi = CPlatformApi {
     gc_stats_json: Some(n_gc_stats_json),
     gc_set_mode: Some(n_gc_set_mode),
     gc_alloc_sampling: Some(n_gc_alloc_sampling),
+    // --- GC entry-point replacement (CPB 3; appended at the end) ---
+    gc_system_gc_override: Some(n_gc_system_gc_override),
 };
 
 // ---------------------------------------------------------------------------

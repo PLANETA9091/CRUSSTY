@@ -452,6 +452,16 @@ pub extern "system" fn JNI_OnLoad(vm: *mut jni::JavaVM, _reserved: *mut c_void) 
         // Already brought up as a JVMTI agent earlier; JNI_OnLoad is a no-op.
         return jni::JNI_VERSION_1_6;
     }
+    // The JVMTI event trampolines dispatch through GLOBAL_AGENT — the
+    // -agentpath/-agentlib entry points set it inside the export macro, but
+    // this hand-written JNI entry is the single-jar path. Without the
+    // registration EVERY event callback silently no-ops here: the class
+    // hook (transform engine + grafts on load AND on retransform), the
+    // ClassPrepare graft binding, the GC pause stats — all dead. Register
+    // FIRST, then init.
+    if jvmti_bindings::set_global_agent(Box::new(CrusstyRuntime)).is_err() {
+        return jni::JNI_ERR;
+    }
     let options = std::env::var("CRUSSTY_RUNTIME_OPTIONS")
         .ok()
         .or_else(|| {
@@ -625,11 +635,24 @@ impl Agent for CrusstyRuntime {
             let bytes = unsafe { std::slice::from_raw_parts(current, current_len) };
             match platform::graft::apply_with(&name, bytes, mode) {
                 Ok(Some(g)) => {
+                    if mode == platform::graft::ApplyMode::Dispatch {
+                        eprintln!(
+                            "[crussty-runtime] retransform pass: {name} grafted ({} → {} bytes, dispatch)",
+                            bytes.len(),
+                            g.len()
+                        );
+                    }
                     pending = Some(g);
                     current = pending.as_ref().map_or(current, Vec::as_ptr);
                     current_len = pending.as_ref().map_or(current_len, Vec::len);
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    if mode == platform::graft::ApplyMode::Dispatch {
+                        eprintln!(
+                            "[crussty-runtime] retransform pass: {name} — no graft matched (mode dispatch)"
+                        );
+                    }
+                }
                 Err(e) => {
                     eprintln!(
                         "[crussty-runtime] graft '{name}' failed; class runs ungrafted: {e}"

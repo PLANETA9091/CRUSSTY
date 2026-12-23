@@ -449,11 +449,99 @@ pub unsafe fn define_and_bind_dispatch(
             ) }
         })
         .collect();
-    env.register_native_methods(cls, &methods)
+    let cls_raw = cls.as_raw();
+    unsafe { env.register_native_methods(cls, &methods) }
         .map_err(|e| format!("bind {name}: {e:?}"))?;
+    // Module access: the dispatch class lives in the bootstrap loader's
+    // UNNAMED module, while java.base (and every other named module) can
+    // only link to it across an explicit read edge + export. Without those
+    // the FIRST call from a retransformed java.base body dies with
+    // IllegalAccessError — exactly what the whole-JVM sweep path hit.
+    if let Err(e) = unsafe { grant_dispatch_module_access(env, target_class, cls_raw) } {
+        eprintln!(
+            "[crussty-runtime] graft dispatch {name}: module access not granted ({e}); \
+             targets in named modules may fail with IllegalAccessError"
+        );
+    }
     eprintln!(
         "[crussty-runtime] graft dispatch class {name} defined ({} native slot(s)) for {target_class}",
         entries.len()
+    );
+    Ok(())
+}
+
+/// Grant the JVM-module access a dispatch class needs for targets living in
+/// NAMED modules (java.base above all): a read edge
+/// `target-module → dispatch-module` (JVMTI AddModuleReads) and the
+/// `dev.crussty.graft` package exported to ALL modules (JVMTI
+/// AddModuleExports with a NULL `to_module` — unnamed modules export
+/// everything already, this covers exotic named-module configurations).
+///
+/// # Safety
+/// `env` must be a live JNIEnv for the current (attached) thread;
+/// `dispatch_cls_raw` a live jclass.
+unsafe fn grant_dispatch_module_access(
+    env: &mut jni::Env,
+    target_class: &str,
+    dispatch_cls_raw: jni::sys::jclass,
+) -> Result<(), String> {
+    // The target must be resolvable from the system-loader view (bootstrap
+    // classes are). App classes resolve into the app loader's unnamed module
+    // — which already reads everything — so this fix only really fires for
+    // java.base-class targets; a resolution failure there means no module
+    // fix and the caller logs it.
+    // The JVMTI surface speaks the raw sys jni types (jvmti-bindings' own
+    // `jni` module) — raw pointer interchange, same object. The jclass came
+    // in raw (the JClass was consumed by RegisterNatives).
+    let dispatch_cls = jni::objects::JClass::from_raw(env, dispatch_cls_raw);
+    let target_c = std::ffi::CString::new(target_class).expect("no interior NUL");
+    let target_name = jni::strings::JNIStr::from_ptr(target_c.as_ptr());
+    let target_cls = env
+        .find_class(target_name)
+        .map_err(|e| format!("resolve {target_class}: {e:?}"))?;
+    let sig = jni::signature::RuntimeMethodSignature::from_str("()Ljava/lang/Module;")
+        .map_err(|e| format!("getModule sig: {e:?}"))?;
+    let target_mod = env
+        .call_method(
+            &target_cls,
+            jni::jni_str!("getModule"),
+            sig.method_signature(),
+            &[],
+        )
+        .map_err(|e| format!("{target_class}.getModule: {e:?}"))?
+        .l()
+        .map_err(|e| format!("target module: {e:?}"))?;
+    let dispatch_mod = env
+        .call_method(
+            dispatch_cls,
+            jni::jni_str!("getModule"),
+            sig.method_signature(),
+            &[],
+        )
+        .map_err(|e| format!("dispatch.getModule: {e:?}"))?
+        .l()
+        .map_err(|e| format!("dispatch module: {e:?}"))?;
+    let Some(jvmti) = crate::jvmti_env() else {
+        return Err("no jvmti env".to_string());
+    };
+    // The JVMTI surface speaks the raw sys jni types (jvmti-bindings' own
+    // `jni` module) — raw pointer interchange, same object.
+    let target_raw =
+        target_mod.as_raw() as jvmti_bindings::sys::jni::jobject;
+    let dispatch_raw =
+        dispatch_mod.as_raw() as jvmti_bindings::sys::jni::jobject;
+    jvmti
+        .add_module_reads(target_raw, dispatch_raw)
+        .map_err(|e| format!("AddModuleReads: {e:?}"))?;
+    // Export to the TARGET module specifically: JVMTI AddModuleExports
+    // rejects a NULL to_module with NULL_POINTER, and the unnamed-module
+    // default (export everything) already covers every OTHER module.
+    jvmti
+        .add_module_exports(dispatch_raw, "dev/crussty/graft", target_raw)
+        .map_err(|e| format!("AddModuleExports: {e:?}"))?;
+    eprintln!(
+        "[crussty-runtime] graft dispatch: module access granted \
+         (read edge → {target_class}, package dev.crussty.graft exported)"
     );
     Ok(())
 }

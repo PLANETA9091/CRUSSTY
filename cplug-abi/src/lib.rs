@@ -272,9 +272,24 @@ pub struct CPlatformApi {
     /// `interval_bytes` allocated (0 = off). The estimate accumulates in
     /// gc_stats_json. 0 on success, negative on failure.
     pub gc_alloc_sampling: Option<unsafe extern "C" fn(interval_bytes: i32) -> i32>,
+
+    // --- gc entry-point replacement (CPB 3, "JVM Core") ------------------------
+    /// Replace the CODE of Java's programmatic GC request entry points with
+    /// the runtime's Rust handler: `RegisterNatives` re-binds the native
+    /// `java.lang.Runtime.gc()V` (the entry `System.gc()` funnels into) — the
+    /// JVM's own native entry is no longer reached by any caller. Modes:
+    /// 0 = force (the request still performs a real full GC — original
+    /// semantics, now executed by the runtime's code), 1 = skip (the request
+    /// ends in Rust: counted + published as `crussty.gc.request`, NO
+    /// collection runs), 2 = restore the JVM's own linkage (RegisterNatives
+    /// with a NULL pointer re-enables the default library lookup). Every
+    /// re-bound request is counted (`gc_stats_json`: `gc_requests`,
+    /// `gc_request_policy`). 0 on success, -1 attach failure, -2 unknown
+    /// mode.
+    pub gc_system_gc_override: Option<unsafe extern "C" fn(mode: i32) -> i32>,
 }
 
-pub const CPB_VERSION: u32 = 2;
+pub const CPB_VERSION: u32 = 3;
 
 /// Agent -> plugin services.
 #[repr(C)]

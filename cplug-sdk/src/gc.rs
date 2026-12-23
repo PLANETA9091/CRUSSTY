@@ -27,7 +27,7 @@
 //! `crate::events` if a module wants to react to long pauses.
 
 use crate::platform_api;
-use std::ffi::{c_char, CString};
+use std::ffi::c_char;
 
 /// Heap ergonomics preset (see runtime gc.rs for the ratio table).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +101,66 @@ pub fn enable_alloc_sampling(interval_bytes: i32) -> i32 {
     unsafe { f(interval_bytes) }
 }
 
+/// What the re-bound programmatic GC request entry does (see
+/// [`override_gc_requests`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GcRequestMode {
+    /// The request still performs a real full GC — original semantics,
+    /// executed by the runtime's Rust code.
+    Force,
+    /// The request ends in Rust: counted, published (`crussty.gc.request`),
+    /// NO collection runs.
+    Skip,
+    /// Restore the JVM's own native linkage (undo a previous override).
+    Original,
+}
+
+impl GcRequestMode {
+    fn id(self) -> i32 {
+        match self {
+            GcRequestMode::Force => 0,
+            GcRequestMode::Skip => 1,
+            GcRequestMode::Original => 2,
+        }
+    }
+}
+
+/// Replace the CODE of Java's programmatic GC request path with the
+/// runtime's Rust handler: the native `java.lang.Runtime.gc()V` (the entry
+/// `System.gc()` funnels into) is re-bound via `RegisterNatives` — the JVM's
+/// own native entry is no longer reached by any caller. Works on the
+/// already-loaded class, no sweep needed. Every request is counted and
+/// published; stats_json reports `gc_request_policy` / `gc_requests`.
+///
+/// ```ignore
+/// use cplug_sdk::gc::{self, GcRequestMode};
+///
+/// // GC requests become ours: count + absorb them (no collection):
+/// gc::override_gc_requests(GcRequestMode::Skip)?;
+/// // ...or keep the original semantics, just in our code:
+/// gc::override_gc_requests(GcRequestMode::Force)?;
+/// // ...and restore the JVM's own binding at any time:
+/// gc::override_gc_requests(GcRequestMode::Original)?;
+/// ```
+///
+/// Returns 0 on success, -1 when the runtime predates CPB 3, -2 unknown
+/// mode, negative on failure.
+pub fn override_gc_requests(mode: GcRequestMode) -> i32 {
+    let Some(api) = platform_api() else {
+        return -1;
+    };
+    // The table entry was appended in CPB 3: on an older runtime the struct
+    // ENDS before this field — reading it would be out-of-bounds, so gate on
+    // the version first.
+    if api.version < 3 {
+        return -1;
+    }
+    let Some(f) = api.gc_system_gc_override else {
+        return -1;
+    };
+    unsafe { f(mode.id()) }
+}
+
 /// Borrowed-pointer read (the runtime owns the stats buffer until the next
 /// call).
 unsafe fn cstr_to_string(p: *const c_char) -> String {
@@ -115,6 +175,7 @@ unsafe fn cstr_to_string(p: *const c_char) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CString;
 
     #[test]
     fn mode_ids_match_the_runtime_table() {
@@ -132,6 +193,15 @@ mod tests {
         assert_eq!(stats_json(), None);
         assert_eq!(set_mode(GcMode::Compact), -1);
         assert_eq!(enable_alloc_sampling(1024), -1);
+        assert_eq!(override_gc_requests(GcRequestMode::Skip), -1);
+        assert_eq!(override_gc_requests(GcRequestMode::Original), -1);
+    }
+
+    #[test]
+    fn request_mode_ids_match_the_runtime_contract() {
+        assert_eq!(GcRequestMode::Force.id(), 0);
+        assert_eq!(GcRequestMode::Skip.id(), 1);
+        assert_eq!(GcRequestMode::Original.id(), 2);
     }
 
     #[test]
