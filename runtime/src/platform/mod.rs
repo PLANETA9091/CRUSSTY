@@ -10,8 +10,11 @@
 pub mod c_bridge;
 pub mod barriers;
 pub mod events;
+pub mod gc;
+pub mod graft;
 pub mod hooks;
 pub mod hot_reload;
+pub mod javacore;
 pub mod network;
 pub mod rcu;
 pub mod rcon;
@@ -26,7 +29,10 @@ pub mod transform;
 
 pub use barriers::*;
 pub use events::*;
+pub use gc::*;
+pub use graft::*;
 pub use hot_reload::*;
+pub use javacore::*;
 pub use network::*;
 pub use rcon::*;
 pub use save_events::*;

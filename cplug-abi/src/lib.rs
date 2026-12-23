@@ -217,9 +217,64 @@ pub struct CPlatformApi {
     // --- side_table (brick 2) -------------------------------------------------
     pub side_table_key: Option<unsafe extern "C" fn(obj: *mut c_void, out: *mut u64) -> i32>,
     pub side_table_named: Option<unsafe extern "C" fn(name: *const c_char, out: *mut u64) -> i32>,
+
+    // --- graft (brick 13, "JVM Core", CPB 2) -----------------------------------
+    /// Replace a Java method body with a native implementation — "change
+    /// Java to Rust" from a module. Registers `(class, method, descriptor)`
+    /// → `fn_ptr`; on class load (or retransform) the runtime rewrites the
+    /// target's `Code` to invoke a synthetic
+    /// `private static|instance native crussty$graft$N(<descriptor>)`
+    /// appended to the class itself, and binds `fn_ptr` to it via
+    /// RegisterNatives (ClassPrepare for new loads, the sweep path for
+    /// already-loaded classes).
+    ///
+    /// ABI CONTRACT for `fn_ptr`: it must point at a function whose
+    /// signature matches the JNI native form of `descriptor` —
+    /// - static target:   `fn(env: *mut JNIEnv, class: jclass, ...typed args) -> typed ret`
+    /// - instance target: `fn(env: *mut JNIEnv, this: jobject, ...typed args) -> typed ret`
+    /// The runtime never calls the pointer itself; the JVM marshals typed
+    /// arguments directly (zero boxing).
+    ///
+    /// Refused: constructors (`<init>`/`<clinit>`), synchronized methods.
+    /// Returns 0 on success, -1 bad args / constructor target, -2 duplicate
+    /// from another module, -3 malformed descriptor, -4 registry poisoned.
+    pub graft_register: Option<unsafe extern "C" fn(
+        class: *const c_char,
+        method: *const c_char,
+        descriptor: *const c_char,
+        fn_ptr: *const c_void,
+    ) -> i32>,
+
+    // --- javacore (brick 15, "JVM Core", CPB 2) ---------------------------------
+    /// Retransform every LOADED class matching `pattern` (`NULL` = the whole
+    /// JVM, `java.*`/`jdk.*` included): the JVMTI pipeline re-runs on their
+    /// ORIGINAL bytes, so transform rules, plugin hooks and grafts apply to
+    /// classes that loaded before the module registered. Returns the number
+    /// of retransformed classes, or negative on failure. Heavy — run it from
+    /// a worker thread.
+    pub java_retransform_sweep:
+        Option<unsafe extern "C" fn(pattern: *const c_char) -> i32>,
+
+    // --- gc (brick 14, "JVM Core", CPB 2) ---------------------------------------
+    /// Force a full GC now (JVMTI ForceGarbageCollection; blocks until it
+    /// ends). 0 on success, negative on failure.
+    pub gc_force: Option<unsafe extern "C" fn() -> i32>,
+    /// GC stats snapshot (JSON): mode, count, total/max/last/avg pause ms,
+    /// alloc sampling interval + estimate, heap usage. The returned pointer
+    /// is valid until the NEXT call of this function (single shared buffer).
+    pub gc_stats_json: Option<unsafe extern "C" fn() -> *const c_char>,
+    /// Heap ergonomics mode: 0 = off, 1 = compact (10/30), 2 = balanced
+    /// (25/50), 3 = performance (40/70) — (Min/MaxHeapFreeRatio pairs set
+    /// live through the HotSpot diagnostic MBean, no restart). 0 on success,
+    /// -2 unknown mode, -3 the MBean bridge failed.
+    pub gc_set_mode: Option<unsafe extern "C" fn(mode: i32) -> i32>,
+    /// Arm allocation sampling: one JVMTI SampledObjectAlloc per
+    /// `interval_bytes` allocated (0 = off). The estimate accumulates in
+    /// gc_stats_json. 0 on success, negative on failure.
+    pub gc_alloc_sampling: Option<unsafe extern "C" fn(interval_bytes: i32) -> i32>,
 }
 
-pub const CPB_VERSION: u32 = 1;
+pub const CPB_VERSION: u32 = 2;
 
 /// Agent -> plugin services.
 #[repr(C)]

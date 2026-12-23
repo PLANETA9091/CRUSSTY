@@ -13,12 +13,12 @@
 //! - nothing here allocates JVM memory; payloads are caller-owned copies.
 
 use crate::platform::{
-    events, hot_reload, network, save_events, scheduler, side_table, signals, storage,
-    telemetry, threads, transform,
+    events, gc, graft, hot_reload, javacore, network, save_events, scheduler, side_table,
+    signals, storage, telemetry, threads, transform,
 };
 use cplug_abi::{
-    CPacket, CPlatformApi, EventCb, FaultCb, PacketHookCb, SaveCb, SchedulerTaskCb, StorageBeginSaveCb,
-    StorageEndSaveCb, StorageNameCb, StorageReadCb, StorageWriteCb,
+    CPacket, CPlatformApi, CPB_VERSION, EventCb, FaultCb, PacketHookCb, SaveCb, SchedulerTaskCb,
+    StorageBeginSaveCb, StorageEndSaveCb, StorageNameCb, StorageReadCb, StorageWriteCb,
 };
 use serde_json::{Number, Value};
 use std::cell::{Cell, RefCell};
@@ -27,8 +27,10 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Table version. MUST match `CPB_VERSION` in cplug-abi.
-pub const CPB_VERSION: u32 = 1;
+/// Table version: imported from cplug-abi (single source of truth — a local
+/// re-definition once drifted from the ABI constant and the JVM Core table
+/// entries were reported as "unavailable" to CPB-2 modules).
+pub use cplug_abi::CPB_VERSION as _CPB_VERSION_IMPORTED;
 
 /// TASK-179 A/B toggle: gate the C-entry JSON parse behind the
 /// zero-subscriber check. `false` = pre-TASK-179 shape (the payload is
@@ -150,7 +152,7 @@ pub const C_PUBLISH_SHELLBACK: bool = true;
 /// c_publish_tape_parity. A/B: bench_c_publish_tape_ab.
 pub const C_PUBLISH_TAPE: bool = true;
 
-unsafe fn cstr(p: *const c_char) -> &'static str {
+pub(crate) unsafe fn cstr(p: *const c_char) -> &'static str {
     if p.is_null() {
         return "";
     }
@@ -1387,6 +1389,78 @@ unsafe extern "C" fn n_side_table_named(name: *const c_char, out: *mut u64) -> i
 }
 
 // ---------------------------------------------------------------------------
+// graft (brick 13, JVM Core)
+// ---------------------------------------------------------------------------
+
+/// The stats-json shared buffer: the returned pointer stays valid until the
+/// NEXT n_gc_stats_json call (documented in cplug-abi).
+static GC_STATS_BUFFER: OnceLock<Mutex<String>> = OnceLock::new();
+
+unsafe extern "C" fn n_graft_register(
+    class: *const c_char,
+    method: *const c_char,
+    descriptor: *const c_char,
+    fn_ptr: *const c_void,
+) -> i32 {
+    let owner = crate::registration_owner();
+    graft::register(owner, class, method, descriptor, fn_ptr)
+}
+
+// ---------------------------------------------------------------------------
+// javacore (brick 15, JVM Core)
+// ---------------------------------------------------------------------------
+
+unsafe extern "C" fn n_java_retransform_sweep(pattern: *const c_char) -> i32 {
+    javacore::sweep_from_c(pattern)
+}
+
+// ---------------------------------------------------------------------------
+// gc (brick 14, JVM Core)
+// ---------------------------------------------------------------------------
+
+unsafe extern "C" fn n_gc_force() -> i32 {
+    match gc::force_gc() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("[c-bridge] gc force: {e}");
+            -1
+        }
+    }
+}
+
+unsafe extern "C" fn n_gc_stats_json() -> *const c_char {
+    let stats = gc::stats_json();
+    let slot = GC_STATS_BUFFER.get_or_init(|| Mutex::new(String::new()));
+    let mut buf = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    buf.clear();
+    buf.push_str(&stats);
+    buf.as_ptr() as *const c_char
+}
+
+unsafe extern "C" fn n_gc_set_mode(mode: i32) -> i32 {
+    let Some(mode) = gc::Mode::from_id(mode) else {
+        return -2;
+    };
+    match gc::set_mode(mode) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("[c-bridge] gc set_mode: {e}");
+            -3
+        }
+    }
+}
+
+unsafe extern "C" fn n_gc_alloc_sampling(interval_bytes: i32) -> i32 {
+    match gc::enable_alloc_sampling(interval_bytes.max(0) as u32) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("[c-bridge] gc alloc sampling: {e}");
+            -1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // table
 // ---------------------------------------------------------------------------
 
@@ -1422,6 +1496,13 @@ pub static PLATFORM_API: CPlatformApi = CPlatformApi {
     hot_reload_leave: Some(n_hot_reload_leave),
     side_table_key: Some(n_side_table_key),
     side_table_named: Some(n_side_table_named),
+    // --- JVM Core (CPB 2; appended at the end, offsets above never move) ---
+    graft_register: Some(n_graft_register),
+    java_retransform_sweep: Some(n_java_retransform_sweep),
+    gc_force: Some(n_gc_force),
+    gc_stats_json: Some(n_gc_stats_json),
+    gc_set_mode: Some(n_gc_set_mode),
+    gc_alloc_sampling: Some(n_gc_alloc_sampling),
 };
 
 // ---------------------------------------------------------------------------

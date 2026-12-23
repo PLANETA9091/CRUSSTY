@@ -6,7 +6,7 @@ need to reinvent them: the **platform bridge** hands the toolbox to any
 module that asks. This page lists what's in the toolbox and the rules for
 using it. Module developers only; end users can skip it.
 
-The runtime ships twelve native primitives under `runtime/src/platform/`.
+The runtime ships fifteen native primitives under `runtime/src/platform/`.
 They are the building blocks every module builds on: instead of reinventing
 event buses, tick routing or persistence in each module, a module uses the
 brick's public API (re-exported from `platform/mod.rs`). Each file is owned
@@ -26,6 +26,9 @@ by exactly one concern; bricks do not depend on each other's internals.
 | barriers | `barriers.rs` | multi-phase synchronization between module threads |
 | telemetry | `telemetry.rs` | metrics registry + UDP export |
 | save_events | `save_events.rs` | world-save lifecycle hooks |
+| graft | `graft.rs` | **JVM Core**: replace a Java method body with a native Rust function (typed JNI args, zero boxing) |
+| gc | `gc.rs` | **JVM Core**: force GC, pause stats, allocation sampling, live heap-ergonomics presets |
+| javacore | `javacore.rs` | **JVM Core**: retransform sweep over the whole loaded JVM (`java.*` included) |
 
 ## Example: events
 

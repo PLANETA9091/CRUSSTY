@@ -16,6 +16,7 @@
   - [Classes & JNI](./sdk-classes.md)
   - [Main thread](./sdk-main-thread.md)
   - [ASM weaving](./sdk-asm.md)
+  - [JVM Core: graft, sweep, GC](./sdk-javacore.md)
 - [Example modules](./examples.md)
 - [Other languages](./other-languages.md)
 - [Troubleshooting](./troubleshooting.md)

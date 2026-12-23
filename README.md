@@ -113,7 +113,7 @@ A module is a directory (or `.zip`/`.jar` archive) with a
 `module.json` manifest and an entry library exporting
 `cplugin_init(api, vm, options)`. It can hook class loading, patch
 bytecode, run code on the server's main thread, and use the platform's
-twelve native bricks (events, storage, hot reload, …) — see
+fifteen native bricks (events, storage, hot reload, …) — see
 [the docs](https://planeta9091.github.io/CRUSSTY/) for the full contract
 and the [`hello` module](https://github.com/PLANETA9091/c-hello) for the
 smallest working example.
@@ -165,7 +165,7 @@ if both markers appear within the timeout; every stage is logged. Env:
 - `cplug-sdk/` — Rust SDK for module authors (hooks, JNI, main thread, ASM)
 - `cplug-sdk-c/` — C binding: the same platform for C/C++/Python/JS modules
 - `runtime/` — JVMTI runtime: recursive scan, topological loading, hook pipeline
-  - `runtime/src/platform/` — the 12 native platform bricks (see table below)
+  - `runtime/src/platform/` — the 15 native platform bricks (see table below)
 - `launcher/` — launcher + single-jar bootstrapper (`Boot.java`)
 - `modules/` — install location for modules (they live in their own repos:
   `c-hello`, `c-dist`, `c-crussty`, `c-cells`, `c-moduleslist`, plus the
@@ -177,7 +177,7 @@ if both markers appear within the timeout; every stage is logged. Env:
 
 ## Platform bricks
 
-The runtime ships twelve primitives under `runtime/src/platform/` — the
+The runtime ships fifteen primitives under `runtime/src/platform/` — the
 building blocks every module uses instead of reinventing them:
 
 | Brick | File | What it gives |
@@ -194,10 +194,39 @@ building blocks every module uses instead of reinventing them:
 | barriers | `barriers.rs` | multi-phase sync between module threads |
 | telemetry | `telemetry.rs` | metrics + UDP export |
 | save_events | `save_events.rs` | world-save lifecycle hooks |
+| graft | `graft.rs` | **JVM Core**: replace a Java method body with a native Rust function — the module's code becomes THE implementation (typed JNI args, no boxing) |
+| gc | `gc.rs` | **JVM Core**: force GC, pause stats, allocation sampling, live heap-ergonomics presets (HotSpot MBean) |
+| javacore | `javacore.rs` | **JVM Core**: retransform sweep over every loaded class — patch `java.*`/`jdk.*` that loaded before the module did |
 
 Signal handlers chain to whatever the JVM had installed (`sigaction`,
 `SA_SIGINFO`): the JVM's own SIGSEGV handling (hs_err, JIT null checks) is
 never clobbered. Disable with `CRUSSTY_NO_SIGNALS=1` for diagnostics.
+
+## JVM Core: edit all of Java on the fly, replace Java with Rust
+
+Beyond kernel-class patching, the runtime can now reach **the entire
+JVM** — `java.*`/`jdk.*` included:
+
+- **Method grafting** (`graft.rs`): a module registers
+  `(class, method, descriptor) -> fn` and the runtime replaces that
+  method's body with a direct call into the module's Rust code — typed
+  JNI arguments, zero boxing, the Java body never runs. Constructors and
+  synchronized methods are refused; the exact method is claim-protected
+  (two modules can never silently graft the same method); a hot reload
+  restores the Java bodies by retransforming.
+- **Whole-JVM sweep** (`javacore.rs`): pushes every already-loaded class
+  matching a pattern through retransformation, so patches apply even to
+  `java.base` classes that loaded long before the module. Boot-time arm:
+  `CRUSSTY_JVM_SWEEP=java/util/*` (or any transform-rule pattern).
+- **GC control** (`gc.rs`): force a GC at a chosen moment, measure every
+  pause, sample allocation pressure, and retune the heap ergonomics live
+  (`CRUSSTY_GC_MODE=compact|balanced|performance` sets the
+  `MinHeapFreeRatio`/`MaxHeapFreeRatio` pair through the HotSpot
+  diagnostic MBean — no restart; `CRUSSTY_ALLOC_SAMPLE=<bytes>` arms
+  allocation sampling).
+
+See [the docs](https://planeta9091.github.io/CRUSSTY/sdk-javacore.html)
+for the module-side API (`cplug_sdk::{graft, javacore, gc}`).
 
 ## Crussty CE native libraries (c-crussty)
 

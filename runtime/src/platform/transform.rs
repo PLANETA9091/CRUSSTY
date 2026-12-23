@@ -573,7 +573,9 @@ impl TransformEngine {
     }
 }
 
-fn matches_pattern(pattern: &str, name: &str) -> bool {
+/// Wildcard match shared with the javacore brick (whole-JVM sweeps use the
+/// exact same pattern grammar as transform rules).
+pub(crate) fn matches_pattern(pattern: &str, name: &str) -> bool {
     if pattern == "*" {
         return true;
     }
@@ -625,60 +627,83 @@ const TAG_PACKAGE: u8 = 20;
 const OP_INVOKESTATIC: u8 = 0xB8;
 
 /// One constant-pool entry: its tag plus the raw payload bytes following it.
-struct CpEntry<'a> {
-    tag: u8,
-    payload: &'a [u8],
+pub(crate) struct CpEntry<'a> {
+    pub(crate) tag: u8,
+    pub(crate) payload: &'a [u8],
 }
 
 /// A parsed class file. `data` is the original buffer; everything else is a
 /// structural view over it. Offsets in `CodeAttr`/`SubAttr` are file offsets
-/// into `data`, valid only against the unmodified buffer.
-struct ClassFile<'a> {
-    data: &'a [u8],
-    cp: Vec<CpEntry<'a>>,
-    cp_end: usize,
+/// into `data`, valid only against the unmodified buffer. The graft engine
+/// (platform/graft.rs) reuses this parser for whole-method replacement, so
+/// the structural surface is `pub(crate)`: section offsets plus per-member
+/// constant-pool indexes are part of that contract.
+pub(crate) struct ClassFile<'a> {
+    pub(crate) data: &'a [u8],
+    pub(crate) cp: Vec<CpEntry<'a>>,
+    /// File offset one past the last constant-pool entry.
+    pub(crate) cp_end: usize,
     #[allow(dead_code)] // parsed for the transform contract; read by tests
     access_flags: u16,
-    this_class: u16,
+    /// Constant-pool index of `this_class` (a Class entry — reusable for
+    /// methodrefs pointing at this class itself, e.g. graft natives).
+    pub(crate) this_class: u16,
     #[allow(dead_code)]
     super_class: u16,
     #[allow(dead_code)]
     interfaces: Vec<u16>,
     #[allow(dead_code)]
     fields: Vec<Member>,
-    methods: Vec<Member>,
+    pub(crate) methods: Vec<Member>,
+    /// File offset of the `methods_count` u2 (right before the methods).
+    pub(crate) methods_count_off: usize,
+    /// File offset one past the last method_info — the start of the class
+    /// attributes. A new method appended exactly here shifts only the class
+    /// attributes, which carry no absolute file references.
+    pub(crate) methods_end: usize,
 }
 
-struct Member {
-    #[allow(dead_code)] // abstract/native is detected via absence of Code
-    access_flags: u16,
-    name: String,
-    descriptor: String,
-    code: Option<CodeAttr>,
+pub(crate) struct Member {
+    /// Read by the graft engine: ACC_STATIC decides the synthetic native's
+    /// form; ACC_SYNCHRONIZED refuses the graft.
+    pub(crate) access_flags: u16,
+    /// Constant-pool indexes of this member's name and descriptor Utf8s —
+    /// the graft engine reuses the descriptor index verbatim for the
+    /// injected native (same signature, zero new Utf8 entries for it).
+    pub(crate) name_idx: u16,
+    pub(crate) desc_idx: u16,
+    pub(crate) name: String,
+    pub(crate) descriptor: String,
+    pub(crate) code: Option<CodeAttr>,
+    /// File offset one past the member's attribute table (== start of the
+    /// next member or the next section).
+    pub(crate) attrs_end: usize,
 }
 
 /// The `Code` attribute of one method, with file offsets of the fields the
 /// instrumenter must patch.
-struct CodeAttr {
+pub(crate) struct CodeAttr {
     /// File offset of the u4 `attribute_length` field (payload start - 4).
-    attr_len_off: usize,
+    pub(crate) attr_len_off: usize,
     /// Original `attribute_length` value (Code payload size in bytes).
-    attr_len: usize,
-    code_len_off: usize,
-    code_off: usize,
-    code_len: usize,
+    pub(crate) attr_len: usize,
+    /// File offset one past the attribute payload (attr_len_off+4+attr_len).
+    pub(crate) attr_end: usize,
+    pub(crate) code_len_off: usize,
+    pub(crate) code_off: usize,
+    pub(crate) code_len: usize,
     /// File offsets of the `start_pc`/`end_pc`/`handler_pc` u2 fields of
     /// each exception-table entry (catch_type is never patched).
-    exc: Vec<(usize, usize, usize)>,
-    sub: Vec<SubAttr>,
+    pub(crate) exc: Vec<(usize, usize, usize)>,
+    pub(crate) sub: Vec<SubAttr>,
 }
 
 /// An attribute located in the file: name, file offset of the
 /// `attribute_name_index` u2, and `attribute_length`.
-struct SubAttr {
-    name: String,
-    off: usize,
-    len: usize,
+pub(crate) struct SubAttr {
+    pub(crate) name: String,
+    pub(crate) off: usize,
+    pub(crate) len: usize,
 }
 
 /// Sequential reader with bounds checks.
@@ -733,7 +758,7 @@ impl<'a> Rd<'a> {
     }
 }
 
-fn parse_class(data: &[u8]) -> Result<ClassFile<'_>, String> {
+pub(crate) fn parse_class(data: &[u8]) -> Result<ClassFile<'_>, String> {
     let mut r = Rd { d: data, p: 0 };
     let magic = r.u4(|| "magic".to_string())?;
     if magic != MAGIC {
@@ -791,11 +816,15 @@ fn parse_class(data: &[u8]) -> Result<ClassFile<'_>, String> {
     for k in 0..fields_count {
         fields.push(parse_member(data, &cp, &mut r, &format!("field #{k}"))?);
     }
+    // The graft engine needs the methods_count u2 position to bump the count
+    // when a native method is appended to the class.
+    let methods_count_off = r.p;
     let methods_count = r.u2(|| "methods_count".to_string())? as usize;
     let mut methods = Vec::with_capacity(methods_count);
     for k in 0..methods_count {
         methods.push(parse_member(data, &cp, &mut r, &format!("method #{k}"))?);
     }
+    let methods_end = r.p;
     let attrs_count = r.u2(|| "class attributes_count".to_string())? as usize;
     for k in 0..attrs_count {
         parse_sub_attr(data, &cp, &mut r, &format!("class attribute #{k}"))?;
@@ -816,6 +845,8 @@ fn parse_class(data: &[u8]) -> Result<ClassFile<'_>, String> {
         interfaces,
         fields,
         methods,
+        methods_count_off,
+        methods_end,
     })
 }
 
@@ -843,9 +874,12 @@ fn parse_member<'a>(
     }
     Ok(Member {
         access_flags,
+        name_idx,
+        desc_idx,
         name,
         descriptor,
         code,
+        attrs_end: r.p,
     })
 }
 
@@ -921,6 +955,7 @@ fn parse_code(data: &[u8], cp: &[CpEntry<'_>], a: &SubAttr) -> Result<CodeAttr, 
     Ok(CodeAttr {
         attr_len_off: a.off - 4,
         attr_len: a.len,
+        attr_end: a.off + a.len,
         code_len_off,
         code_off,
         code_len,
@@ -948,7 +983,7 @@ fn cp_get<'a>(class: &ClassFile<'a>, idx: u16) -> Result<(u8, &'a [u8]), String>
     Ok((e.tag, e.payload))
 }
 
-fn class_name(class: &ClassFile<'_>, idx: u16) -> Result<String, String> {
+pub(crate) fn class_name(class: &ClassFile<'_>, idx: u16) -> Result<String, String> {
     let (tag, payload) = cp_get(class, idx)?;
     if tag != TAG_CLASS {
         return Err(format!("constant pool #{idx} is not a Class (tag {tag})"));
@@ -968,7 +1003,7 @@ fn name_and_type(class: &ClassFile<'_>, idx: u16) -> Result<(String, String), St
 }
 
 /// Resolve a Methodref/InterfaceMethodref to `(owner, name, descriptor)`.
-fn resolve_methodref(class: &ClassFile<'_>, idx: u16) -> Result<(String, String, String), String> {
+pub(crate) fn resolve_methodref(class: &ClassFile<'_>, idx: u16) -> Result<(String, String, String), String> {
     let (tag, payload) = cp_get(class, idx)?;
     if !matches!(tag, TAG_METHODREF | TAG_IFACE_METHODREF) {
         return Err(format!("constant pool #{idx} is not a method reference (tag {tag})"));

@@ -20,7 +20,10 @@
 
 pub mod asm;
 pub mod classes;
+pub mod gc;
+pub mod graft;
 pub mod hooks;
+pub mod javacore;
 pub mod log;
 pub mod main_thread;
 pub mod weave;
@@ -50,6 +53,28 @@ static RETRANSFORM: AtomicUsize = AtomicUsize::new(0);
 /// (bridge classes, native name/sig pairs) so modules never collide.
 static CLAIM: AtomicUsize = AtomicUsize::new(0);
 static CLAIM_OWNER: AtomicUsize = AtomicUsize::new(0);
+
+/// The platform-brick function table (CPAPI 3+). `0` when the runtime
+/// predates it — the JVM Core wrappers (gc / graft / javacore) then degrade
+/// to "unsupported" instead of panicking.
+static PLATFORM: AtomicUsize = AtomicUsize::new(0);
+
+/// The runtime's CPlatformApi table, or None when unknown (no init yet, or
+/// a pre-JVM-Core runtime whose table version is older than the graft /
+/// javacore / gc entries).
+pub fn platform_api() -> Option<&'static cplug_abi::CPlatformApi> {
+    let addr = PLATFORM.load(Ordering::Relaxed);
+    if addr == 0 {
+        return None;
+    }
+    // SAFETY: the pointer came from the runtime's CPluginApi.platform — a
+    // process-lifetime C-allocated table owned by the runtime.
+    let table = unsafe { (addr as *const cplug_abi::CPlatformApi).as_ref() }?;
+    if table.version < 2 {
+        return None; // table predates the JVM Core entries
+    }
+    Some(table)
+}
 
 /// Claim a unique global resource key ("class:a/b/C", "native:a/b/C#m:sig")
 /// before registering it with the JVM. Returns true when the key is free or
@@ -106,6 +131,7 @@ pub unsafe fn init(api: *const CPluginApi, vm: JavaVmPtr) {
         );
         CLAIM.store(api_ref.claim.map(|f| f as usize).unwrap_or(0), Ordering::Relaxed);
         CLAIM_OWNER.store(api as usize, Ordering::Relaxed);
+        PLATFORM.store(api_ref.platform as usize, Ordering::Relaxed);
         // register the SDK dispatch hook once (idempotent per process)
         if let Some(register) = api_ref.register_class_hook {
             unsafe { register(std::ptr::null_mut(), sdk_dispatch_hook) };

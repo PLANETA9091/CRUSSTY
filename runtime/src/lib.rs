@@ -203,7 +203,7 @@ fn libs() -> &'static Mutex<Vec<Library>> {
     LIBS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn jvmti_env() -> Option<Jvmti> {
+pub(crate) fn jvmti_env() -> Option<Jvmti> {
     JVMTI_ENV
         .get()
         .map(|p| unsafe { Jvmti::from_raw(*p as *mut jvmti::jvmtiEnv) })
@@ -246,6 +246,35 @@ fn with_attached<R>(f: impl FnOnce() -> R) -> Option<R> {
     }
 }
 
+/// Public-facing alias used by the platform bricks (gc / javacore / graft):
+/// same attach semantics as [`with_attached`], exposed behind the crate root
+/// so brick files never reach the private VM statics directly.
+pub(crate) fn with_attached_public<R>(f: impl FnOnce() -> R) -> Option<R> {
+    with_attached(f)
+}
+
+/// Attach (like [`with_attached`]) and hand the closure a live JNI env for
+/// the current thread. Detach happens after `f` returns and its result was
+/// moved out, so `f` must not return anything borrowing the env.
+///
+/// Built on the jni crate's own attach guard (`attach_current_thread`) so an
+/// already-attached thread is never detached and a fresh one is attached +
+/// detached exactly once. NOTE: `::jni` (leading `::`) is deliberate — the
+/// jvmti-bindings prelude glob-exported at this crate root carries a
+/// DIFFERENT `jni` module (its raw sys bindings), which would otherwise
+/// shadow the jni crate here.
+pub(crate) fn with_attached_env<R>(f: impl FnOnce(&mut ::jni::Env) -> R) -> Option<R> {
+    let vm_ptr = VM.get().copied()? as *mut ::jni::sys::JavaVM;
+    unsafe {
+        if vm_ptr.is_null() || (*vm_ptr).is_null() {
+            return None;
+        }
+        let vm = ::jni::JavaVM::from_raw(vm_ptr);
+        vm.attach_current_thread(|env: &mut ::jni::Env| Ok::<R, ::jni::errors::Error>(f(env)))
+            .ok()
+    }
+}
+
 #[derive(Default)]
 struct CrusstyRuntime;
 
@@ -268,9 +297,26 @@ impl CrusstyRuntime {
         if let Err(e) = jvmti.add_capabilities_with(|caps| {
             caps.set_can_generate_all_class_hook_events(true);
             caps.set_can_retransform_classes(true);
+            // JVM Core (javacore.rs): RedefineClasses is the only path to the
+            // classes defined BEFORE the agent claimed its capabilities
+            // (java.base's core loads during JVM creation, before Agent_OnLoad
+            // even runs — retransform refuses them with INVALID_CLASS).
+            caps.set_can_redefine_classes(true);
         }) {
             eprintln!("[crussty-runtime] add capabilities failed: {e:?}");
             return jni::JNI_ERR;
+        }
+        // JVM Core bricks (gc.rs): GC events + allocation sampling. The
+        // sampling capability is optional (not every JVM profile offers it)
+        // — a refusal here only disables the alloc-pressure meter, never
+        // the boot.
+        if let Err(e) = jvmti.add_capabilities_with(|caps| {
+            caps.set_can_generate_garbage_collection_events(true);
+            caps.set_can_generate_sampled_object_alloc_events(true);
+        }) {
+            eprintln!(
+                "[crussty-runtime] gc capabilities unavailable (gc stats degrade): {e:?}"
+            );
         }
         if let Err(e) = jvmti.set_event_callbacks(get_default_callbacks()) {
             eprintln!("[crussty-runtime] set callbacks failed: {e:?}");
@@ -279,7 +325,15 @@ impl CrusstyRuntime {
         // VMInit is our "the VM is fully initialized" edge, and JVMTI only
         // accepts the request from the OnLoad phase.
         let onload = matches!(jvmti.get_phase(), Ok(p) if p == jvmti::JVMTI_PHASE_ONLOAD);
-        let mut events = vec![jvmti::JVMTI_EVENT_CLASS_FILE_LOAD_HOOK];
+        let mut events = vec![
+            jvmti::JVMTI_EVENT_CLASS_FILE_LOAD_HOOK,
+            // JVM Core: GC pause tracking (gc.rs), ClassPrepare for graft
+            // native binding (graft.rs — the callback gates on live grafts,
+            // zero JNI work while none are registered).
+            jvmti::JVMTI_EVENT_GARBAGE_COLLECTION_START,
+            jvmti::JVMTI_EVENT_GARBAGE_COLLECTION_FINISH,
+            jvmti::JVMTI_EVENT_CLASS_PREPARE,
+        ];
         if onload {
             events.push(jvmti::JVMTI_EVENT_VM_INIT);
         }
@@ -341,6 +395,16 @@ fn bring_up(opts: &AgentOptions, vm: JavaVmPtr, options: &str) {
         // The watcher stands down until the kernel's game port is up, so
         // arming it here (before the kernel boots) races nothing.
         platform::rcon::install();
+        // JVM Core bricks: GC control (env-armed modes/sampling) and the
+        // opt-in whole-JVM boot sweep (CRUSSTY_JVM_SWEEP=<pattern>).
+        platform::gc::install();
+        if let Ok(pat) = std::env::var("CRUSSTY_JVM_SWEEP") {
+            let pat = pat.trim();
+            if !pat.is_empty() {
+                eprintln!("[crussty-runtime] jvm sweep armed: pattern '{pat}'");
+                platform::javacore::schedule_boot_sweep(pat.to_string());
+            }
+        }
         eprintln!(
             "[crussty-runtime] transform engine: {} rule(s) registered",
             platform::transform::global_engine().rules().len()
@@ -539,6 +603,41 @@ impl Agent for CrusstyRuntime {
         // install race into a safe no-op window.
         let engine_armed = hook_classes_ready();
 
+        // 0. JVM Core graft pass (graft.rs): WHOLE-method replacement — a
+        //    registered (class, method, descriptor) gets its body swapped for
+        //    a call into the module's own native (see the brick docs). Runs
+        //    BEFORE the transform engine and needs no hook classes (the
+        //    synthetic native lives inside the target class itself), so the
+        //    gate here is just the lock-free live-count.
+        if platform::graft::live_count() > 0
+            && !platform::javacore::REDefINE_GATE.load(Ordering::Acquire)
+            && current_len > 0
+            && !current.is_null()
+        {
+            // Retransformation (javacore sweeps) forbids schema changes —
+            // grafts switch to Dispatch bodies there; class DEFINITION keeps
+            // the zero-indirection Inline shape.
+            let mode = if platform::javacore::RETRANSFORM_GATE.load(Ordering::Acquire) {
+                platform::graft::ApplyMode::Dispatch
+            } else {
+                platform::graft::ApplyMode::Inline
+            };
+            let bytes = unsafe { std::slice::from_raw_parts(current, current_len) };
+            match platform::graft::apply_with(&name, bytes, mode) {
+                Ok(Some(g)) => {
+                    pending = Some(g);
+                    current = pending.as_ref().map_or(current, Vec::as_ptr);
+                    current_len = pending.as_ref().map_or(current_len, Vec::len);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!(
+                        "[crussty-runtime] graft '{name}' failed; class runs ungrafted: {e}"
+                    );
+                }
+            }
+        }
+
         // 1. Platform transform engine (BEFORE plugin hooks): transform rules
         //    registered by the platform bricks (network / scheduler / storage
         //    surfaces) run on the pristine bytes; plugins then see the
@@ -702,6 +801,45 @@ impl Agent for CrusstyRuntime {
         if let Some(p) = pending.take() {
             platform::transform::recycle_class_buffer(p);
         }
+    }
+
+    /// JVM Core: GC pause tracking (gc.rs). The Start/Finish pair brackets
+    /// one stop-the-world window; Finish publishes the pause to telemetry +
+    /// the event bus.
+    fn garbage_collection_start(&self) {
+        platform::gc::on_gc_start();
+    }
+
+    fn garbage_collection_finish(&self) {
+        platform::gc::on_gc_finish();
+    }
+
+    /// JVM Core: allocation-pressure meter (gc.rs). Only fires when a
+    /// sampling interval is armed via the platform API / env — otherwise the
+    /// event is not enabled and this is never called.
+    fn sampled_object_alloc(
+        &self,
+        _jni: *mut jni::JNIEnv,
+        _thread: jni::jthread,
+        _object: jni::jobject,
+        _klass: jni::jclass,
+        size: jni::jlong,
+    ) {
+        platform::gc::on_alloc_sample(size);
+    }
+
+    /// JVM Core: graft native binding (graft.rs). Fires for every prepared
+    /// class once any graft exists; the callback first gates on the live
+    /// graft count (zero JNI work while no module registered a graft), then
+    /// resolves the class name and binds `crussty$graft$N` natives only for
+    /// classes the graft engine actually rewrote.
+    fn class_prepare(
+        &self,
+        jni: *mut jni::JNIEnv,
+        _thread: jni::jthread,
+        klass: jni::jclass,
+    ) {
+        platform::graft::on_class_prepare(jni, klass);
     }
 }
 
@@ -1094,6 +1232,30 @@ unsafe extern "C" fn api_claim(owner: usize, key: *const c_char) -> i32 {
 /// be a valid NUL-terminated internal class name for the duration of the
 /// call (the hook classes and every patched kernel class are named by it).
 unsafe extern "C" fn api_retransform_class(name: *const c_char) -> i32 {
+    // JVM Core: delegate to the javacore path — it handles retransformation
+    // with Dispatch-mode grafts (schema-preserving) and the redefine
+    // fallback for pre-capability classes. The name is read first.
+    if !name.is_null() {
+        let mut end = 0usize;
+        while end < 512 && *name.add(end) != 0 {
+            end += 1;
+        }
+        if let Ok(nm) = std::str::from_utf8(std::slice::from_raw_parts(name.cast::<u8>(), end)) {
+            let nm = nm.replace('.', "/");
+            return match platform::javacore::retransform_one(&nm) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("[crussty-runtime] retransform {nm}: {e}");
+                    -5
+                }
+            };
+        }
+    }
+    -3
+}
+
+#[allow(dead_code)]
+unsafe extern "C" fn api_retransform_class_legacy(name: *const c_char) -> i32 {
     with_attached(|| {
         let Some(env) = jvmti_env() else {
             return -3;

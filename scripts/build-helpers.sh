@@ -44,7 +44,8 @@ javac "${JAVAC_FLAGS[@]}" -d runtime/build/hooks \
   runtime/hook-src/dev/crussty/hooks/SchedulerHooks.java \
   runtime/hook-src/dev/crussty/hooks/NetHooks.java \
   runtime/hook-src/dev/crussty/hooks/TickHook.java \
-  runtime/hook-src/dev/crussty/hooks/StorageHooks.java
+  runtime/hook-src/dev/crussty/hooks/StorageHooks.java \
+  runtime/hook-src/dev/crussty/hooks/GcHelper.java
 
 echo "== launcher single-jar Boot (launcher/build/) =="
 # Committed and embedded byte-for-byte by the CLI (`crussty build`, see
